@@ -63,7 +63,7 @@ public:
     // BUFFER的字节数
     static constexpr uint32_t BUFFER_SIZE_BYTE_32B = 32;
     /* =================编译期常量的基本块信息================= */
-    static constexpr uint32_t s1BaseSize = 64;
+    static constexpr uint32_t s1BaseSize = IS_WIDE_G ? SMLA_A5_WIDE_G_MAX : 64U;
     static constexpr uint32_t s2BaseSize = 128;
     static constexpr uint32_t vec1Srcstride = (s1BaseSize >> 1) + 1;
     static constexpr uint32_t dVTemplateType = 512;
@@ -243,11 +243,12 @@ private:
         return true;
     }
 
-    // Split-G already shares the gather over four AIVs. Keep its offset layout.
+    // A full 128-row tile gives each Split-G AIV 32 rows, aligned to both
+    // descriptor pairs and 16-row DMA groups. Partial tiles keep raw offsets.
     // Dynamic Top-K can shorten the consumer tile independently of causal K.
     __aicore__ inline bool UsePackedPairs(const ConstInfo &info) const
     {
-        return IS_VEC_S2PHYADDR && !IS_SPLIT_G && KV_LAYOUT_T == SMLA_LAYOUT::PA_BBND &&
+        return IS_VEC_S2PHYADDR && KV_LAYOUT_T == SMLA_LAYOUT::PA_BBND &&
                TEMPLATE_MODE == SMLATemplateMode::CSA_TEMPLATE_MODE && dVTemplateType == 512 &&
                sizeof(KV_T) == 2 && s2BaseSize == 128 && info.cmpMaskMode != 0 && !info.hasCmpTopkLength;
     }
@@ -873,7 +874,9 @@ __aicore__ inline void CSABlockVec<TEMPLATE_ARGS>::StageLegacyVec1Lse(LocalTenso
     AttentionCommon::S2SplitFdStagingLayout stagingLayout = {constInfo.gSize, dTemplateAlign64, GetStagingSlotNum(),
                                                              AttentionCommon::FD_BROADCAST_ELEMS_PER_ROW,
                                                              AttentionCommon::FD_REDUCE_CHUNK_ROWS};
-    LocalTensor<float> tmpUb = this->stage2OutBufs.tensor.template ReinterpretCast<float>();
+    // Vec1 can finish a split before Vec2 consumes the previous tile, even across rows.
+    // Keep the two broadcast blocks separate from the live FP32 output accumulator.
+    LocalTensor<float> tmpUb = this->batchReduceTmpUb.tensor;
     AttentionCommon::StageVec1Lse(stagingLayout, fdStagingBase, GetCrossCoreWorkspaceIdx(runInfo),
                                   GetFaStagingMOffset(runInfo, constInfo), static_cast<uint32_t>(runInfo.halfMRealSize),
                                   maxUb, sumUb, tmpUb, INNERCORE_STAGE2, INNERCORE_STAGE_FD_MTE3_V);
@@ -883,10 +886,11 @@ TEMPLATES_DEF_NO_DEFAULT
 __aicore__ inline void CSABlockVec<TEMPLATE_ARGS>::CopyOutVec1Lse(LocalTensor<float> &maxUb, LocalTensor<float> &sumUb,
                                                                   RunInfo &runInfo, ConstInfo &constInfo)
 {
-    bool copyOutLse =
-        constInfo.returnSoftmaxLse && runInfo.halfMRealSize > 0 && runInfo.s2LoopCount == runInfo.s2LoopLimit;
+    // Only the reduction has the complete denominator for a split row.
+    bool copyOutLse = constInfo.returnSoftmaxLse && !runInfo.isCrossCoreSplit && runInfo.halfMRealSize > 0 &&
+                      runInfo.s2LoopCount == runInfo.s2LoopLimit;
     if constexpr (IS_BATCH_CONSISTENCY) {
-        copyOutLse = copyOutLse && !runInfo.isCrossCoreSplit && !runInfo.needReduce;
+        copyOutLse = copyOutLse && !runInfo.needReduce;
     }
     if (!copyOutLse) {
         return;
@@ -1379,6 +1383,11 @@ __aicore__ inline void CSABlockVec<TEMPLATE_ARGS>::SoftmaxInitBuffer(uint32_t &u
         batchReduceTmpUb = {LocalTensor<float>(TPosition::VECIN, ubAddr, 768),
                             0}; // 768：batchReduceTmpUb申请内存大小为768个float
         ubAddr += 768U * sizeof(float);
+    } else {
+        // StageVec1Lse uses two 1 KiB regions (max and sum), up to 32 rows per AIV.
+        constexpr uint32_t lseScratchBytes = 2U * 1024U;
+        batchReduceTmpUb = {LocalTensor<float>(TPosition::VECIN, ubAddr, lseScratchBytes / sizeof(float)), 0};
+        ubAddr += lseScratchBytes;
     }
     softmaxExpBufs[0] = {LocalTensor<T>(TPosition::VECIN, ubAddr, softmaxBufSize / sizeof(T)), 0};
     ubAddr += softmaxBufSize;

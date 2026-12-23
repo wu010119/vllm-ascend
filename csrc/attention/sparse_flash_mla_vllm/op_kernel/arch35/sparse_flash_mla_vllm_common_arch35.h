@@ -14,6 +14,7 @@
  */
 #ifndef SPARSE_FLASH_MLA_VLLM_COMMON_ARCH35_H
 #define SPARSE_FLASH_MLA_VLLM_COMMON_ARCH35_H
+#include "../sparse_flash_mla_vllm_template_tiling_key.h"
 #include <type_traits>
 #include "kernel_tiling/kernel_tiling.h"
 #include "../sparse_flash_mla_vllm_common.h"
@@ -132,7 +133,8 @@ __aicore__ constexpr uint64_t Align64Func(uint64_t data)
     X(TEMPLATE_MODE, SMLATemplateMode, SMLATemplateMode::CSA_TEMPLATE_MODE) \
     X(IS_SPLIT_G, bool, false) \
     X(IS_BATCH_CONSISTENCY, bool, false) \
-    X(IS_VEC_S2PHYADDR, bool, false)
+    X(IS_VEC_S2PHYADDR, bool, false) \
+    X(IS_WIDE_G, bool, false)
 
 /* 1. 生成带默认值的模版Template */
 #define GEN_TYPE_PARAM(name) typename name,

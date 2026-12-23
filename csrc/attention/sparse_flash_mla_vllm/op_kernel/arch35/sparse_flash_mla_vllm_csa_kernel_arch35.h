@@ -40,6 +40,45 @@ using namespace regbaseutil;
 using AttentionCommon::FdRunInfo;
 
 namespace SMLAKernel {
+// All Cube and Vector cores must select the same schedule before any synchronization.
+// For causal attention the first row has the shortest KV range in each sequence.
+__aicore__ inline bool CanUseWideG(const SparseFlashMlaVllmTilingData &tiling, __gm__ uint8_t *cuQ,
+                                   __gm__ uint8_t *usedOri, __gm__ uint8_t *usedCmp, __gm__ uint8_t *residual)
+{
+    const auto &p = tiling.baseParams;
+    const auto &c = tiling.cmpParams;
+    constexpr uint32_t tile = 128U;
+    if (p.nNumOfQInOneGroup <= 64U || p.nNumOfQInOneGroup > SMLA_A5_WIDE_G_MAX || p.usedCoreNum == 0 ||
+        p.qSeqSize < p.usedCoreNum || p.batchSize == 0 || p.oriMaskMode != 4 || p.oriWinLeft != tile - 1 ||
+        p.oriWinRight != 0 || c.cmpMaskMode != 3 || c.cmpRatio != 4 || c.cmpSparseBlockCount == 0 ||
+        c.cmpSparseBlockCount % tile != 0 || cuQ == nullptr || usedOri == nullptr || usedCmp == nullptr) {
+        return false;
+    }
+    GlobalTensor<int32_t> offsets, ori, cmp, rem;
+    offsets.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t *>(cuQ));
+    ori.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t *>(usedOri));
+    cmp.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t *>(usedCmp));
+    if (residual != nullptr) {
+        rem.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t *>(residual));
+    }
+    int64_t start = offsets.GetValue(0);
+    if (start != 0) {
+        return false;
+    }
+    for (uint32_t b = 0; b < p.batchSize; ++b) {
+        const int64_t end = offsets.GetValue(b + 1);
+        const int64_t q = end - start;
+        const int64_t restored = static_cast<int64_t>(cmp.GetValue(b)) * 4 +
+                                 (residual == nullptr ? 0 : rem.GetValue(b));
+        if (q <= 0 || static_cast<int64_t>(ori.GetValue(b)) + 1 < q + tile ||
+            restored + 1 < q + 4LL * c.cmpSparseBlockCount) {
+            return false;
+        }
+        start = end;
+    }
+    return start == p.qSeqSize;
+}
+
 template <typename CubeBlockType, typename VecBlockType>
 class SparseFlashMlaVllmCsaKernel {
 public:
@@ -58,6 +97,7 @@ public:
     __aicore__ inline void Process();
 
 private:
+    __aicore__ inline void SplitWideRows();
     __aicore__ inline void ProcessMainLoop();
     __aicore__ inline int64_t GetSeqLen(int32_t bIdx, bool hasActualSeq, bool hasCuSeqlens,
                                         GlobalTensor<int32_t> &actualSeqGm, GlobalTensor<int32_t> &cuSeqlensGm,
@@ -173,7 +213,7 @@ __aicore__ inline void SparseFlashMlaVllmCsaKernel<CubeBlockType, VecBlockType>:
     }
     this->metadataGm.SetGlobalBuffer((__gm__ uint32_t *)metadata);
 
-    constInfo.s1BaseSize = 64;
+    constInfo.s1BaseSize = IS_WIDE_G ? SMLA_A5_WIDE_G_MAX : 64U;
     constInfo.s2BaseSize = 128;
 
     this->ParseTilingData(cuSeqlensQ, sequsedQ, cuSeqlensOriKv, cuSeqlensCmpKv, seqUsedOriKV, seqUsedCmpKV,
@@ -181,14 +221,17 @@ __aicore__ inline void SparseFlashMlaVllmCsaKernel<CubeBlockType, VecBlockType>:
     vecBlock.InitVecBlock(cuSeqlensQ, cuSeqlensOriKv, cuSeqlensCmpKv, seqUsedOriKV, seqUsedCmpKV, cmpResidualKV);
     vecBlock.CleanOutput(attentionOut, softmaxLse, constInfo);
 
-    // 从meta data解析分核信息
-    bN2StartIdx = metadataGm.GetValue(GetAttrAbsIndex(aicIdx, FA_BN2_START_INDEX, false));
-    gS1StartIdx = metadataGm.GetValue(GetAttrAbsIndex(aicIdx, FA_M_START_INDEX, false));
-    bN2EndIdx = metadataGm.GetValue(GetAttrAbsIndex(aicIdx, FA_BN2_END_INDEX, false));
-    nextGs1Idx = metadataGm.GetValue(GetAttrAbsIndex(aicIdx, FA_M_END_INDEX, false));
-    hasLoad = metadataGm.GetValue(GetAttrAbsIndex(aicIdx, FA_CORE_ENABLE_INDEX, false));
-    if (nextGs1Idx != 0) {
-        bN2EndIdx++;
+    if constexpr (IS_WIDE_G) {
+        SplitWideRows();
+    } else {
+        bN2StartIdx = metadataGm.GetValue(GetAttrAbsIndex(aicIdx, FA_BN2_START_INDEX, false));
+        gS1StartIdx = metadataGm.GetValue(GetAttrAbsIndex(aicIdx, FA_M_START_INDEX, false));
+        bN2EndIdx = metadataGm.GetValue(GetAttrAbsIndex(aicIdx, FA_BN2_END_INDEX, false));
+        nextGs1Idx = metadataGm.GetValue(GetAttrAbsIndex(aicIdx, FA_M_END_INDEX, false));
+        hasLoad = metadataGm.GetValue(GetAttrAbsIndex(aicIdx, FA_CORE_ENABLE_INDEX, false));
+        if (nextGs1Idx != 0) {
+            bN2EndIdx++;
+        }
     }
 
     this->InitGlobalBuffer(query, oriKV, cmpKV, oriSparseIndices, cmpSparseIndices, oriBlockTable, cmpBlockTable,
@@ -216,6 +259,38 @@ __aicore__ inline void SparseFlashMlaVllmCsaKernel<CubeBlockType, VecBlockType>:
     }
     this->ComputeConstexpr();
     this->InitLocalBuffer();
+}
+
+template <typename CubeBlockType, typename VecBlockType>
+__aicore__ inline void SparseFlashMlaVllmCsaKernel<CubeBlockType, VecBlockType>::SplitWideRows()
+{
+    // Divide the flattened TND rows among physical Cubes. The two corresponding
+    // Vector cores use the same aicIdx for address generation and execution.
+    const uint32_t cores = tilingData->baseParams.usedCoreNum;
+    const uint32_t rows = constInfo.s1Size;
+    const uint32_t core = aicIdx;
+    const uint32_t base = rows / cores;
+    const uint32_t extra = rows % cores;
+    const uint32_t begin = core * base + (core < extra ? core : extra);
+    const uint32_t end = begin + base + (core < extra ? 1U : 0U);
+    hasLoad = 1U;
+    bN2StartIdx = 0;
+    bN2EndIdx = 1;
+    gS1StartIdx = begin;
+    nextGs1Idx = end;
+    // Map [begin, end) to the first batch and the exclusive end of the last batch.
+    for (uint32_t b = 1; b < constInfo.bSize; ++b) {
+        const uint32_t offset = cuSeqlensQGm.GetValue(b);
+        if (offset <= begin) {
+            bN2StartIdx = b;
+            gS1StartIdx = begin - offset;
+        }
+        if (offset >= end) {
+            break;
+        }
+        bN2EndIdx = b + 1;
+        nextGs1Idx = end - offset;
+    }
 }
 
 template <typename CubeBlockType, typename VecBlockType>
@@ -390,7 +465,8 @@ template <typename CubeBlockType, typename VecBlockType>
 __aicore__ inline void SparseFlashMlaVllmCsaKernel<CubeBlockType, VecBlockType>::InitMMResBuf(__gm__ uint8_t *workspace)
 {
     // L1: [l1P x2][cube L1], l1P 必须放在最前面保证与 vec 申请地址相同
-    uint32_t mm2LeftSize = constInfo.s1BaseSize * constInfo.s2BaseSize;
+    // L1 stores NZ rows aligned to 16. UB only needs the actual rows per AIV.
+    uint32_t mm2LeftSize = Align16Func(constInfo.s1BaseSize) * constInfo.s2BaseSize;
     uint32_t l1PAddr = 0;
     l1PBuffers[0] = {LocalTensor<Q_T>(TPosition::A1, l1PAddr, mm2LeftSize), 0};
     l1PAddr += (mm2LeftSize * sizeof(Q_T));
@@ -531,14 +607,26 @@ __aicore__ inline void SparseFlashMlaVllmCsaKernel<CubeBlockType, VecBlockType>:
         SyncAll<false>();
     }
     FdRunInfo fdRunInfo;
+    bool needReduce = true;
     if ASCEND_IS_AIV {
-        ParseFdRunInfo(fdRunInfo);
+        if constexpr (IS_WIDE_G) {
+            needReduce = false;
+        } else if constexpr (IS_SPLIT_G && !IS_BATCH_CONSISTENCY) {
+            // GenMetadata assigns reduction work to a contiguous prefix of AIVs.
+            // Every AIV must make the same decision about entering SyncAll.
+            needReduce = metadataGm.GetValue(GetAttrAbsIndex(0, FD_CORE_ENABLE_INDEX, true)) != 0;
+        }
+        if (needReduce) {
+            ParseFdRunInfo(fdRunInfo);
+        }
     }
     ProcessMainLoop();
     if ASCEND_IS_AIV {
-        SyncAll();
-        if (fdRunInfo.coreEnable) {
-            this->vecBlock.ProcessFlashDecode(fdRunInfo, this->constInfo);
+        if (needReduce) {
+            SyncAll();
+            if (fdRunInfo.coreEnable) {
+                this->vecBlock.ProcessFlashDecode(fdRunInfo, this->constInfo);
+            }
         }
     }
     FreeEvent();
@@ -547,7 +635,6 @@ __aicore__ inline void SparseFlashMlaVllmCsaKernel<CubeBlockType, VecBlockType>:
 template <typename CubeBlockType, typename VecBlockType>
 __aicore__ inline void SparseFlashMlaVllmCsaKernel<CubeBlockType, VecBlockType>::ProcessMainLoop()
 {
-    uint32_t hasLoad = metadataGm.GetValue(GetAttrAbsIndex(aicIdx, FA_CORE_ENABLE_INDEX, false));
     int64_t maxS2LoopCnt = 0;
     if constexpr (IS_SPLIT_G) {
         maxS2LoopCnt = static_cast<int64_t>(metadataGm.GetValue(GetAttrAbsIndex(aicIdx, FA_S2_MAX_NUM, false)));
@@ -564,21 +651,20 @@ __aicore__ inline void SparseFlashMlaVllmCsaKernel<CubeBlockType, VecBlockType>:
         return;
     }
 
-    // 从meta data解析分核信息
-    uint32_t bN2StartIdx = metadataGm.GetValue(GetAttrAbsIndex(aicIdx, FA_BN2_START_INDEX, false));
-    uint32_t gS1StartIdx = metadataGm.GetValue(GetAttrAbsIndex(aicIdx, FA_M_START_INDEX, false));
-    uint32_t s2StartIdx = metadataGm.GetValue(GetAttrAbsIndex(aicIdx, FA_S2_START_INDEX, false));
-    uint32_t bN2EndIdx = metadataGm.GetValue(GetAttrAbsIndex(aicIdx, FA_BN2_END_INDEX, false));
-    uint32_t nextGs1Idx = metadataGm.GetValue(GetAttrAbsIndex(aicIdx, FA_M_END_INDEX, false));
-    uint32_t s2EndIdx = metadataGm.GetValue(GetAttrAbsIndex(aicIdx, FA_S2_END_INDEX, false));
-    uint32_t firstFdDataWorkspaceIdx =
-        metadataGm.GetValue(GetAttrAbsIndex(aicIdx, FA_FIRST_FD_DATA_WORKSPACE_IDX_INDEX, false));
+    uint32_t s2StartIdx = 0;
+    uint32_t s2EndIdx = 0;
+    uint32_t firstFdDataWorkspaceIdx = 0;
+    if constexpr (!IS_WIDE_G) {
+        s2StartIdx = metadataGm.GetValue(GetAttrAbsIndex(aicIdx, FA_S2_START_INDEX, false));
+        s2EndIdx = metadataGm.GetValue(GetAttrAbsIndex(aicIdx, FA_S2_END_INDEX, false));
+        firstFdDataWorkspaceIdx =
+            metadataGm.GetValue(GetAttrAbsIndex(aicIdx, FA_FIRST_FD_DATA_WORKSPACE_IDX_INDEX, false));
+        if (nextGs1Idx == 0 && s2EndIdx != 0) {
+            bN2EndIdx++;
+        }
+    }
 
     uint32_t s2LoopLimit = 0;
-
-    if (nextGs1Idx != 0 || s2EndIdx != 0) {
-        bN2EndIdx++;
-    }
 
     int64_t taskId = 0;
     bool notLast = true;
@@ -599,7 +685,15 @@ __aicore__ inline void SparseFlashMlaVllmCsaKernel<CubeBlockType, VecBlockType>:
         ComputeS1LoopInfo<TEMPLATE_INTF_ARGS>(runParam, this->constInfo, lastBN, nextGs1Idx, gS1StartIdx, s2EndIdx);
 
         int64_t gS1LoopEnd = lastBN ? (runParam.gs1LoopEndIdx + PRELOAD_NUM) : runParam.gs1LoopEndIdx;
-        for (int64_t gS1Index = runParam.gs1LoopStartIdx; gS1Index < gS1LoopEnd; gS1Index++) {
+        // Keep dense windows in phase across Cube pairs. A leading KV suffix would
+        // shift every subsequent window against another pair's sparse gather.
+        const bool deferSuffix = IS_SPLIT_G && !IS_BATCH_CONSISTENCY && s2StartIdx != 0 &&
+                                 bnIdx == bN2StartIdx && lastBN;
+        for (int64_t pos = runParam.gs1LoopStartIdx; pos < gS1LoopEnd; ++pos) {
+            int64_t gS1Index = pos;
+            if (deferSuffix && pos < runParam.gs1LoopEndIdx) {
+                gS1Index = pos + 1 == runParam.gs1LoopEndIdx ? runParam.gs1LoopStartIdx : pos + 1;
+            }
             bool notLastThreeLoop = true;
             bool notLastTwoLoop = true;
             if (lastBN) {
@@ -656,6 +750,11 @@ __aicore__ inline void SparseFlashMlaVllmCsaKernel<CubeBlockType, VecBlockType>:
                 if constexpr (!IS_BATCH_CONSISTENCY) {
                     if (runParam.isCrossCoreSplit) {
                         runParam.s2SplitIdx = s2SplitIdxCounter++;
+                        // FD slots follow the original row order even when the trailing
+                        // prefix runs before the deferred suffix. Leave single cuts alone.
+                        if (deferSuffix && s2EndIdx != 0 && runParam.gs1LoopEndIdx > runParam.gs1LoopStartIdx + 1) {
+                            runParam.s2SplitIdx = gS1Index == runParam.gs1LoopStartIdx ? 0 : 1;
+                        }
                     }
                 }
                 s2LoopLimit = runParam.s2LoopEndIdx - 1;
