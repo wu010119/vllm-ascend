@@ -38,7 +38,7 @@
 
 #include <stdint.h>
 
-#include <common/op_kernel/arch35/vf/vf_flash_decode_arch35.h>
+#include SMLA_A5_OP_HEADER(arch35/vf/vf_flash_decode_arch35.h)
 #include "static_buffer.h"
 
 namespace AttentionCommon {

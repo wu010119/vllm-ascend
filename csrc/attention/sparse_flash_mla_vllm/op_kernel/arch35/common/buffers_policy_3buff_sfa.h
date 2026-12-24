@@ -15,7 +15,7 @@
 #ifndef BUFFER_POLICY_SFA_H
 #define BUFFER_POLICY_SFA_H
 
-#include <common/op_kernel/buffers_policy.h>
+#include SMLA_A5_OP_HEADER(buffers_policy.h)
 
 namespace fa_base_matmul {
 // 申请3个buffer, 轮转

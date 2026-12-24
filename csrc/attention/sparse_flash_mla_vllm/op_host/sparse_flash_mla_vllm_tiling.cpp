@@ -2441,12 +2441,7 @@ ge::graphStatus SparseFlashMlaVllmTiling::DoOpTiling(SMLATilingInfo *tilingInfo)
             constexpr uint32_t D_SIZE = 512;
             constexpr uint32_t VEC_RES_ELEM_SIZE = 2;
             uint32_t gmSize = S2_BASE_SIZE * D_SIZE * VEC_RES_ELEM_SIZE * TRIPLE_BUFFER_NUM;
-            // The A5 kernel selects the schedule using the actual query lengths.
-            // Reserve one gather ring per physical Cube whenever it may use the wide path.
-            const bool mayUseWideG = tilingInfo->gSize <= SMLA_A5_WIDE_G_MAX && !tilingInfo->batchConsistency &&
-                                     tilingInfo->perfMode == SMLATemplateMode::CSA_TEMPLATE_MODE &&
-                                     tilingInfo->qLayout == SMLALayout::TND && tilingInfo->kvLayout == SMLALayout::PA_BBND;
-            if (isSplitG && !mayUseWideG) {
+            if (isSplitG) {
                 gmSize *= (aicNum >> 1U);
             } else {
                 gmSize *= aicNum;

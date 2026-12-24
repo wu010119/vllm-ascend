@@ -77,20 +77,6 @@ __global__ __aicore__ void sparse_flash_mla_vllm(
     __gm__ uint8_t *user = GetUserWorkspace(workspace);
 
 #if (__CCE_AICORE__ == 310)
-    if constexpr (SPLIT_G && !BATCH_CONSISTENCY && TEMPLATE_MODE == CSA_TEMPLATE &&
-                  static_cast<SMLA_LAYOUT>(LAYOUT_T) == SMLA_LAYOUT::TND &&
-                  static_cast<SMLA_LAYOUT>(KV_LAYOUT_T) == SMLA_LAYOUT::PA_BBND) {
-        GET_TILING_DATA_WITH_STRUCT(SparseFlashMlaVllmTilingData, wideTiling, tiling);
-        if (metadata != nullptr && seqUsedQ == nullptr && oriTopkLength == nullptr && cmpTopkLength == nullptr &&
-            CanUseWideG(wideTiling, cuSeqlensQ, seqUsedOriKV, seqUsedCmpKV, cmpResidualKV)) {
-            using WideType = typename std::conditional<ORIG_DTYPE_Q == DT_FLOAT16, half, bfloat16_t>::type;
-            // Keep the Split-G tiling key but consume one unsplit row per Cube.
-            SMLA_OP_IMPL(SMLAKernel::SparseFlashMlaVllmCsaKernel, SparseFlashMlaVllmTilingData, WideType, WideType,
-                         float, WideType, FLASH_DECODE, SMLA_LAYOUT::TND, SMLA_LAYOUT::PA_BBND,
-                         static_cast<SMLATemplateMode>(TEMPLATE_MODE), false, false, IS_VEC_S2PHYADDR, true);
-            return;
-        }
-    }
     if constexpr (ORIG_DTYPE_Q == DT_FLOAT16 && ORIG_DTYPE_ORI_KV == DT_FLOAT16 && ORIG_DTYPE_ATTN_OUT == DT_FLOAT16) {
         if constexpr (TEMPLATE_MODE == CSA_TEMPLATE || TEMPLATE_MODE == ORI_SPARSE_TEMPLATE ||
                       TEMPLATE_MODE == ORI_CMP_SPARSE_TEMPLATE) {

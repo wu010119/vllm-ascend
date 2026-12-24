@@ -19,10 +19,10 @@
 #include "sparse_flash_mla_vllm_common_arch35.h"
 #include "common/static_matmul.h"
 
-#include <common/op_kernel/offset_calculator.h>
-#include <common/op_kernel/matmul.h>
-#include <common/op_kernel/FixpipeOut.h>
-#include <common/op_kernel/CopyInL1.h>
+#include SMLA_A5_OP_HEADER(offset_calculator.h)
+#include SMLA_A5_OP_HEADER(matmul.h)
+#include SMLA_A5_OP_HEADER(FixpipeOut.h)
+#include SMLA_A5_OP_HEADER(CopyInL1.h)
 
 using namespace AscendC;
 using namespace AscendC::Impl::Detail;
@@ -393,6 +393,29 @@ __aicore__ inline void CSABlockCube<TEMPLATE_ARGS>::IterateLoadQK(
         isSparse = runInfo.isCmp ? true : false;
     }
 
+    if (constInfo.decodeGather != nullptr) {
+        WaitFlag<HardEvent::MTE1_MTE2>(INNERCORE_L1KV(l1KLoadBufId));
+        LocalTensor<Q_T> dst = l1RightBufs[runInfo.taskIdMod3].tensor;
+        if (isSparse) {
+            GlobalTensor<Q_T> kv;
+            kv.SetGlobalBuffer(reinterpret_cast<__gm__ Q_T *>(constInfo.decodeGather));
+            const auto row = runInfo.s2StartIdx + (runInfo.s2LoopCount - runInfo.oriKvLoopEndIdx) * 128;
+            if (TEMPLATE_MODE == SMLATemplateMode::CSA_TEMPLATE_MODE && runInfo.isCmp &&
+                runInfo.s2RealSize == 128 && constInfo.dSize == 512) {
+                CopyToL1Nd2Nz<Q_T>(dst, kv[row * 512], 128, 256, constInfo.mm1Kb);
+                SetFlag<HardEvent::MTE2_MTE1>(6 + runInfo.taskIdMod2);
+                CopyToL1Nd2Nz<Q_T>(dst[32768], kv[row * 512 + 256], 128, 256, constInfo.mm1Kb);
+            } else {
+                CopyToL1Nd2Nz<Q_T>(dst, kv[row * constInfo.dSize], runInfo.s2RealSize, constInfo.dSize, constInfo.mm1Kb);
+            }
+        } else {
+            CalcS2Coord(runInfo, constInfo);
+            LoadKGmToL1(dst, runInfo, constInfo);
+        }
+        SetFlag<HardEvent::MTE2_MTE1>(INNERCORE_L1KV(l1KLoadBufId));
+        l1KLoadBufId = (l1KLoadBufId + 1) % l1KBufNum;
+        return;
+    }
     if constexpr (IS_SPLIT_G) {
         // Publish KV readiness before waiting for the local L1 slot. The paired
         // Cube can start its copy while this Cube finishes reading the old slot.
@@ -416,7 +439,13 @@ __aicore__ inline void CSABlockCube<TEMPLATE_ARGS>::IterateLoadQK(
             v0ResGm.WaitCrossCore();
         }
         GlobalTensor<Q_T> v0ResGmTensor = v0ResGm.template GetTensor<Q_T>();
-        CopyToL1Nd2Nz<Q_T>(dst, v0ResGmTensor, runInfo.s2RealSize, constInfo.dSize, constInfo.mm1Kb);
+        if (TEMPLATE_MODE == SMLATemplateMode::CSA_TEMPLATE_MODE && runInfo.isCmp && runInfo.s2RealSize == 128 && constInfo.dSize == 512 && runInfo.s2RealSize == 128 && constInfo.dSize == 512) {
+            CopyToL1Nd2Nz<Q_T>(dst[128 * 0], v0ResGmTensor[0], 128, 256, constInfo.mm1Kb);
+            SetFlag<HardEvent::MTE2_MTE1>(6 + runInfo.taskIdMod2);
+            CopyToL1Nd2Nz<Q_T>(dst[128 * 256], v0ResGmTensor[256], 128, 256, constInfo.mm1Kb);
+        } else {
+            CopyToL1Nd2Nz<Q_T>(dst, v0ResGmTensor, runInfo.s2RealSize, constInfo.dSize, constInfo.mm1Kb);
+        }
     }
     SetFlag<HardEvent::MTE2_MTE1>(INNERCORE_L1KV(l1KLoadBufId));
     if constexpr (IS_SPLIT_G) {
@@ -451,7 +480,12 @@ __aicore__ inline void CSABlockCube<TEMPLATE_ARGS>::IterateBmm1Impl(StaticBuffer
                                                                     ConstInfo &constInfo)
 {
     LocalTensor<Q_T> curL1RightTensor = l1RightBufs[runInfo.taskIdMod3].tensor;
-    WaitFlag<HardEvent::MTE2_MTE1>(INNERCORE_L1KV(l1KMatmul1BufId));
+    const bool splitTransfer = TEMPLATE_MODE == SMLATemplateMode::CSA_TEMPLATE_MODE && runInfo.isCmp && runInfo.s2RealSize == 128 && constInfo.dSize == 512;
+    if (splitTransfer) {
+        WaitFlag<HardEvent::MTE2_MTE1>(6 + runInfo.taskIdMod2);
+    } else {
+        WaitFlag<HardEvent::MTE2_MTE1>(INNERCORE_L1KV(l1KMatmul1BufId));
+    }
     l1KMatmul1BufId = (l1KMatmul1BufId + 1) % l1KBufNum;
 
     StaticBuffer<T> &cBuf = IS_WIDE_G ? l0CBufs[0] : l0C.GetNext();
@@ -475,6 +509,9 @@ __aicore__ inline void CSABlockCube<TEMPLATE_ARGS>::IterateBmm1Impl(StaticBuffer
     curL1QBufId = (curL1QBufId + 1) % l1QBufNum;
     if (unlikely(runInfo.s2LoopCount == 0)) {
         WaitFlag<HardEvent::MTE2_MTE1>(INNERCORE_L1Q(curL1QBufId));
+    }
+    if (splitTransfer) {
+        WaitFlag<HardEvent::MTE2_MTE1>(INNERCORE_L1KV(runInfo.taskIdMod3));
     }
     param.singleK = constInfo.dSize - param.singleK;
     param.isOutKFisrt = false;

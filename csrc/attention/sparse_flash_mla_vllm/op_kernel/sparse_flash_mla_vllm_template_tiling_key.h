@@ -22,9 +22,6 @@
 #define SMLA_LAYOUT_TND 1
 #define SMLA_LAYOUT_PA_BBND 2
 
-// Shared by the A5 workspace bound and the full-group kernel.
-#define SMLA_A5_WIDE_G_MAX 72U
-
 #define ASCENDC_TPL_4_BW 4
 
 #define SWA_TEMPLATE 0

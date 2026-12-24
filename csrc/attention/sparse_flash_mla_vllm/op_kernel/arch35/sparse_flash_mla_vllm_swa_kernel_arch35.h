@@ -22,12 +22,12 @@
 #include "kernel_operator.h"
 #include "../sparse_flash_mla_vllm_kernel_metadata.h"
 
-#include <common/op_kernel/matmul.h>
+#include SMLA_A5_OP_HEADER(matmul.h)
 #if __has_include("common/buffers_policy_3buff_sfa.h")
 #include "common/buffers_policy_3buff_sfa.h"
 #endif
-#include <common/op_kernel/FixpipeOut.h>
-#include <common/op_kernel/CopyInL1.h>
+#include SMLA_A5_OP_HEADER(FixpipeOut.h)
+#include SMLA_A5_OP_HEADER(CopyInL1.h)
 
 #include "kernel_operator_list_tensor_intf.h"
 

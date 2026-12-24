@@ -22,6 +22,17 @@
 #include "common/static_buffer.h"
 #endif
 
+// Prefer the configured transformer include root. Standard CANN builds also
+// expose the target include directory below the toolkit's platform directory.
+#if __has_include(<common/op_kernel/attn_buffer.h>)
+#define SMLA_A5_OP_HEADER(file) <common/op_kernel/file>
+#elif __has_include(<../../opp/built-in/op_impl/ai_core/tbe/impl/ops_transformer/ascendc/common/op_kernel/attn_buffer.h>)
+#define SMLA_A5_OP_HEADER(file) <../../opp/built-in/op_impl/ai_core/tbe/impl/ops_transformer/ascendc/common/op_kernel/file>
+#else
+#error "SparseFlashMlaVllm arch35 requires CANN transformer headers"
+#endif
+
+constexpr uint32_t SMLA_A5_WIDE_G_MAX = 72U;
 constexpr uint64_t BLOCK_BYTE = 32;
 constexpr uint32_t NEGATIVE_MIN_VAULE_FP32 = 0xFF7FFFFF;
 

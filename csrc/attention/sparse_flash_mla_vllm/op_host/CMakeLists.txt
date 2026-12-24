@@ -24,14 +24,6 @@ add_ops_compile_options(
             -mllvm -cce-aicore-hoist-movemask=false
 )
 
-# Arch35 uses the zero-based sequence parser and buffer APIs from CANN's
-# transformer headers. Keep the repository's common headers for A2/A3.
-add_ops_compile_options(
-    OP_NAME SparseFlashMlaVllm
-    COMPUTE_UNIT ascend950
-    OPTIONS -I${ASCEND_CANN_PACKAGE_PATH}/opp/built-in/op_impl/ai_core/tbe/impl/ops_transformer/ascendc
-)
-
 add_modules_sources(OPTYPE sparse_flash_mla_vllm ACLNNTYPE aclnn)
 
 include(${CMAKE_CURRENT_SOURCE_DIR}/checkers/checker_sources.cmake)

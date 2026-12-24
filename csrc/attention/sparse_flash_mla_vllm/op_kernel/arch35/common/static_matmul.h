@@ -20,7 +20,7 @@
 #ifndef SPARSE_FLASH_MLA_VLLM_MATMUL_STATIC_H
 #define SPARSE_FLASH_MLA_VLLM_MATMUL_STATIC_H
 
-#include <common/op_kernel/matmul.h>
+#include SMLA_A5_OP_HEADER(matmul.h)
 #include "static_buffer.h"
 using namespace AscendC;
 

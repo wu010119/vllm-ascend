@@ -22,9 +22,9 @@
 #include "kernel_operator.h"
 #include "../sparse_flash_mla_vllm_kernel_metadata.h"
 
-#include <common/op_kernel/matmul.h>
-#include <common/op_kernel/FixpipeOut.h>
-#include <common/op_kernel/CopyInL1.h>
+#include SMLA_A5_OP_HEADER(matmul.h)
+#include SMLA_A5_OP_HEADER(FixpipeOut.h)
+#include SMLA_A5_OP_HEADER(CopyInL1.h)
 #if __has_include("common/buffers_policy_3buff_sfa.h")
 #include "common/buffers_policy_3buff_sfa.h"
 #endif
@@ -48,6 +48,9 @@ __aicore__ inline bool CanUseWideG(const SparseFlashMlaVllmTilingData &tiling, _
     const auto &p = tiling.baseParams;
     const auto &c = tiling.cmpParams;
     constexpr uint32_t tile = 128U;
+    if ((GetBlockNum() & 1U) != 0U) {
+        return false;
+    }
     if (p.nNumOfQInOneGroup <= 64U || p.nNumOfQInOneGroup > SMLA_A5_WIDE_G_MAX || p.usedCoreNum == 0 ||
         p.qSeqSize < p.usedCoreNum || p.batchSize == 0 || p.oriMaskMode != 4 || p.oriWinLeft != tile - 1 ||
         p.oriWinRight != 0 || c.cmpMaskMode != 3 || c.cmpRatio != 4 || c.cmpSparseBlockCount == 0 ||
@@ -60,6 +63,17 @@ __aicore__ inline bool CanUseWideG(const SparseFlashMlaVllmTilingData &tiling, _
     cmp.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t *>(usedCmp));
     if (residual != nullptr) {
         rem.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t *>(residual));
+    }
+    if (p.batchSize == 1) {
+        // The only TND interval must span the entire query. Check both
+        // endpoints, but keep the length tests independent of their GM loads.
+        const int64_t q = p.qSeqSize;
+        const int64_t firstOri = static_cast<int64_t>(ori.GetValue(0)) + 1 - q;
+        const int64_t firstCmp = static_cast<int64_t>(cmp.GetValue(0)) * 4 + 1 - q;
+        const int64_t tail = residual == nullptr ? 0 : rem.GetValue(0);
+        const int32_t begin = offsets.GetValue(0);
+        const int32_t end = offsets.GetValue(1);
+        return begin == 0 && end == q && firstOri >= tile && firstCmp + tail >= 4LL * c.cmpSparseBlockCount;
     }
     int64_t start = offsets.GetValue(0);
     if (start != 0) {
@@ -83,6 +97,9 @@ template <typename CubeBlockType, typename VecBlockType>
 class SparseFlashMlaVllmCsaKernel {
 public:
     ARGS_TRAITS;
+    static constexpr bool allowWideG = IS_SPLIT_G && !IS_BATCH_CONSISTENCY &&
+        TEMPLATE_MODE == SMLATemplateMode::CSA_TEMPLATE_MODE && LAYOUT_T == SMLA_LAYOUT::TND &&
+        KV_LAYOUT_T == SMLA_LAYOUT::PA_BBND;
     __aicore__ inline SparseFlashMlaVllmCsaKernel(){};
 
     __aicore__ inline void Init(__gm__ uint8_t *query, __gm__ uint8_t *oriKV, __gm__ uint8_t *cmpKV,
@@ -163,7 +180,20 @@ private:
     bool hasActualSeqOriKvlen = false;
     bool hasActualSeqCmpKvlen = false;
     /* workspace 空间 */
-    BuffersPolicy3buffSFA<BufferType::GM, SyncType::CROSS_CORE_SYNC_BACKWARD> v0ResGmBuffers;
+    using GatherBuffers = typename std::conditional<IS_WIDE_G,
+        BuffersPolicyDB<BufferType::GM, SyncType::CROSS_CORE_SYNC_BACKWARD>,
+        BuffersPolicy3buffSFA<BufferType::GM, SyncType::CROSS_CORE_SYNC_BACKWARD>>::type;
+    GatherBuffers v0ResGmBuffers;
+
+    __aicore__ inline auto &GetGatherBuffer(const RunInfo &info)
+    {
+        if constexpr (IS_WIDE_G) {
+            // AIC and AIV each advance once per task, including dense tasks.
+            return v0ResGmBuffers.Get();
+        } else {
+            return v0ResGmBuffers.Get(info.taskIdMod3);
+        }
+    }
     BufferManager<BufferType::GM> fdStagingBufferManager;
     BuffersPolicySingleBuffer<BufferType::GM, SyncType::NO_SYNC> fdStagingBuffer;
     BuffersPolicySingleBuffer<BufferType::GM, SyncType::NO_SYNC> intraCoreCombineBuffer;
@@ -177,6 +207,7 @@ private:
     uint32_t bN2EndIdx;
     uint32_t nextGs1Idx;
     uint32_t hasLoad;
+    static constexpr uint32_t decodeHeads = 16U;
 
     /* 初始化后不变的信息 */
     ConstInfo constInfo;
@@ -196,6 +227,33 @@ __aicore__ inline void SparseFlashMlaVllmCsaKernel<CubeBlockType, VecBlockType>:
     __gm__ uint8_t *attentionOut, __gm__ uint8_t *softmaxLse, __gm__ uint8_t *workspace,
     const SparseFlashMlaVllmTilingData *__restrict tiling)
 {
+    if constexpr (allowWideG) {
+        // The host still selects the Split-G key. All cores must agree on the
+        // row schedule before setting up any pipeline or cross-core events.
+        if (metadata != nullptr && sequsedQ == nullptr && oriTopkLength == nullptr && cmpTopkLength == nullptr &&
+            CanUseWideG(*tiling, cuSeqlensQ, seqUsedOriKV, seqUsedCmpKV, cmpResidualKV)) {
+            using WideCube = typename std::conditional<g_coreType == AscendC::AIC,
+                CSABlockCube<Q_T, KV_T, T, OUTPUT_T, IS_FD, LAYOUT_T, KV_LAYOUT_T, TEMPLATE_MODE,
+                             false, false, IS_VEC_S2PHYADDR, true>,
+                CSABlockCubeDummy<Q_T, KV_T, T, OUTPUT_T, IS_FD, LAYOUT_T, KV_LAYOUT_T, TEMPLATE_MODE,
+                                  false, false, IS_VEC_S2PHYADDR, true>>::type;
+            using WideVec = typename std::conditional<g_coreType == AscendC::AIC,
+                CSABlockVecDummy<Q_T, KV_T, T, OUTPUT_T, IS_FD, LAYOUT_T, KV_LAYOUT_T, TEMPLATE_MODE,
+                                 false, false, IS_VEC_S2PHYADDR, true>,
+                CSABlockVec<Q_T, KV_T, T, OUTPUT_T, IS_FD, LAYOUT_T, KV_LAYOUT_T, TEMPLATE_MODE,
+                            false, false, IS_VEC_S2PHYADDR, true>>::type;
+            SparseFlashMlaVllmCsaKernel<WideCube, WideVec> wide;
+            wide.Init(query, oriKV, cmpKV, oriSparseIndices, cmpSparseIndices, oriBlockTable, cmpBlockTable,
+                      cuSeqlensQ, cuSeqlensOriKv, cuSeqlensCmpKv, sequsedQ, seqUsedOriKV, seqUsedCmpKV,
+                      cmpResidualKV, oriTopkLength, cmpTopkLength, sinks, metadata, attentionOut, softmaxLse,
+                      workspace, tiling);
+            wide.Process();
+            // The wide specialization has already consumed the complete
+            // invocation. There is no Split-G pipeline left for Process().
+            this->tilingData = nullptr;
+            return;
+        }
+    }
     fa_base_matmul::ResetIdCounter();
     constInfo.subBlockIdx = GetSubBlockIdx();
     if ASCEND_IS_AIC {
@@ -234,6 +292,28 @@ __aicore__ inline void SparseFlashMlaVllmCsaKernel<CubeBlockType, VecBlockType>:
         }
     }
 
+    // One valid TND query with no FD work. Replicate only its head
+    // partition, preserving all KV tiles and the softmax reduction order.
+    if constexpr (!IS_BATCH_CONSISTENCY && !IS_WIDE_G && IS_VEC_S2PHYADDR &&
+                  TEMPLATE_MODE == SMLATemplateMode::CSA_TEMPLATE_MODE && LAYOUT_T == SMLA_LAYOUT::TND &&
+                  KV_LAYOUT_T == SMLA_LAYOUT::PA_BBND && sizeof(KV_T) == 2) {
+        const uint32_t count = constInfo.cmpSparseBlockCount;
+        const uint32_t slots = IS_SPLIT_G ? (GetBlockNum() >> 1U) : GetBlockNum();
+        // A 128-row KV tile occupies one of the existing three GM slots per group.
+        if (constInfo.s1Size == 1 && constInfo.bSize == 1 && !hasActualSeqQlen && hasCuSeqlensQ &&
+            constInfo.gSize == (IS_SPLIT_G ? 128U : 64U) && !constInfo.returnSoftmaxLse &&
+            GetBlockNum() >= constInfo.gSize / decodeHeads && constInfo.dSize == 512 &&
+            constInfo.cmpMaskMode == 3 && constInfo.cmpRatio == 4 && constInfo.sparseBlockSize == 1 &&
+            cmpTopkLength == nullptr && oriTopkLength == nullptr && hasActualSeqCmpKvlen &&
+            count != 0 && count % 128 == 0 && count <= 384U * slots &&
+            count <= 2048 && constInfo.cmpMaxBlockNumPerBatch <= 4096 &&
+            actualSeqCmpKvlenGm.GetValue(0) >= static_cast<int32_t>(count) &&
+            metadataGm.GetValue(GetAttrAbsIndex(0, FD_CORE_ENABLE_INDEX, true)) == 0 &&
+            metadataGm.GetValue(GetAttrAbsIndex(IS_SPLIT_G ? 2 : 1, FA_CORE_ENABLE_INDEX, false)) == 0 &&
+            metadataGm.GetValue(GetAttrAbsIndex(0, FA_CORE_ENABLE_INDEX, false)) == 1) {
+            constInfo.decodeGather = workspace;
+        }
+    }
     this->InitGlobalBuffer(query, oriKV, cmpKV, oriSparseIndices, cmpSparseIndices, oriBlockTable, cmpBlockTable,
                            cuSeqlensQ, cuSeqlensOriKv, cuSeqlensCmpKv, sequsedQ, seqUsedOriKV, seqUsedCmpKV,
                            cmpResidualKV, oriTopkLength, cmpTopkLength, sinks, workspace, tiling); // gm设置
@@ -251,11 +331,22 @@ __aicore__ inline void SparseFlashMlaVllmCsaKernel<CubeBlockType, VecBlockType>:
         }
     }
 
+    // Retain original ownership until descriptor generation has completed.
+    // Formerly idle Cubes must not read unspecified per-core metadata fields.
+    if (constInfo.decodeGather != nullptr) {
+        hasLoad = aicIdx < constInfo.gSize / decodeHeads;
+        bN2StartIdx = 0;
+        bN2EndIdx = 1;
+        gS1StartIdx = 0;
+        nextGs1Idx = 0;
+    }
     InitMMResBuf(workspace);
-    if constexpr (IS_BATCH_CONSISTENCY) {
-        vecBlock.InitS2SplitStaging(intraCoreCombineBuffer.Get(), crossCoreCombineBuffer.Get());
-    } else {
-        vecBlock.InitS2SplitStaging(fdStagingBuffer.Get());
+    if constexpr (!IS_WIDE_G) {
+        if constexpr (IS_BATCH_CONSISTENCY) {
+            vecBlock.InitS2SplitStaging(intraCoreCombineBuffer.Get(), crossCoreCombineBuffer.Get());
+        } else {
+            vecBlock.InitS2SplitStaging(fdStagingBuffer.Get());
+        }
     }
     this->ComputeConstexpr();
     this->InitLocalBuffer();
@@ -500,13 +591,20 @@ __aicore__ inline void SparseFlashMlaVllmCsaKernel<CubeBlockType, VecBlockType>:
         if constexpr (IS_SPLIT_G) {
             v0ResTotalOffset = v0ResSize * 3 * (aicIdx >> 1U);
         } else {
-            v0ResTotalOffset = v0ResSize * 3 * aicIdx;
+            // A full WideG row never needs FD staging. With the Split-G
+            // workspace budget each Cube has 1.5 gather slots plus at least
+            // 65 * 512 floats of FD space. Two 128 KiB slots fit per Cube.
+            v0ResTotalOffset = v0ResSize * (IS_WIDE_G ? 2U : 3U) * aicIdx;
         }
         v0ResGmBufferManager.Init(workspace + v0ResTotalOffset);
         v0ResGmBuffers.Init(v0ResGmBufferManager, v0ResSize);
         v0ResGmBuffers.Get().SetCrossCoreID(INVALID_CROSS_CORE_EVENT_ID, CROSSCORE_V0RES(0));
         v0ResGmBuffers.Get().SetCrossCoreID(INVALID_CROSS_CORE_EVENT_ID, CROSSCORE_V0RES(1));
-        v0ResGmBuffers.Get().SetCrossCoreID(INVALID_CROSS_CORE_EVENT_ID, CROSSCORE_V0RES(2));
+        if constexpr (IS_WIDE_G) {
+            return;
+        } else {
+            v0ResGmBuffers.Get().SetCrossCoreID(INVALID_CROSS_CORE_EVENT_ID, CROSSCORE_V0RES(2));
+        }
     }
     int64_t fdStagingOffset = 0LL;
     if constexpr (IS_SPLIT_G || TEMPLATE_MODE == SMLATemplateMode::CSA_TEMPLATE_MODE ||
@@ -600,10 +698,23 @@ __aicore__ inline void SparseFlashMlaVllmCsaKernel<CubeBlockType, VecBlockType>:
 template <typename CubeBlockType, typename VecBlockType>
 __aicore__ inline void SparseFlashMlaVllmCsaKernel<CubeBlockType, VecBlockType>::Process()
 {
+    if constexpr (allowWideG) {
+        if (this->tilingData == nullptr) {
+            return;
+        }
+    }
     // SyncAll Cube和Vector都需要调用
     if constexpr (IS_VEC_S2PHYADDR) {
-        SyncAll<false>();
+        if (constInfo.decodeGather == nullptr) {
+            SyncAll<false>();
+        }
     } else if (this->constInfo.needInit) {
+        SyncAll<false>();
+    }
+    if (constInfo.decodeGather != nullptr) {
+        if constexpr (g_coreType == AscendC::AIV) {
+            vecBlock.StageDecode(constInfo);
+        }
         SyncAll<false>();
     }
     FdRunInfo fdRunInfo;
@@ -611,9 +722,10 @@ __aicore__ inline void SparseFlashMlaVllmCsaKernel<CubeBlockType, VecBlockType>:
     if ASCEND_IS_AIV {
         if constexpr (IS_WIDE_G) {
             needReduce = false;
-        } else if constexpr (IS_SPLIT_G && !IS_BATCH_CONSISTENCY) {
+        } else if constexpr (!IS_BATCH_CONSISTENCY) {
             // GenMetadata assigns reduction work to a contiguous prefix of AIVs.
-            // Every AIV must make the same decision about entering SyncAll.
+            // Unsplit heads can also finish without a reduction. Use the same
+            // first record on every AIV so the final barrier stays uniform.
             needReduce = metadataGm.GetValue(GetAttrAbsIndex(0, FD_CORE_ENABLE_INDEX, true)) != 0;
         }
         if (needReduce) {
@@ -637,7 +749,7 @@ __aicore__ inline void SparseFlashMlaVllmCsaKernel<CubeBlockType, VecBlockType>:
 {
     int64_t maxS2LoopCnt = 0;
     if constexpr (IS_SPLIT_G) {
-        maxS2LoopCnt = static_cast<int64_t>(metadataGm.GetValue(GetAttrAbsIndex(aicIdx, FA_S2_MAX_NUM, false)));
+        maxS2LoopCnt = constInfo.decodeGather != nullptr ? 0 : static_cast<int64_t>(metadataGm.GetValue(GetAttrAbsIndex(aicIdx, FA_S2_MAX_NUM, false)));
     }
     if (hasLoad == 0) {
         if ASCEND_IS_AIC {
@@ -654,7 +766,7 @@ __aicore__ inline void SparseFlashMlaVllmCsaKernel<CubeBlockType, VecBlockType>:
     uint32_t s2StartIdx = 0;
     uint32_t s2EndIdx = 0;
     uint32_t firstFdDataWorkspaceIdx = 0;
-    if constexpr (!IS_WIDE_G) {
+    if (!IS_WIDE_G && constInfo.decodeGather == nullptr) {
         s2StartIdx = metadataGm.GetValue(GetAttrAbsIndex(aicIdx, FA_S2_START_INDEX, false));
         s2EndIdx = metadataGm.GetValue(GetAttrAbsIndex(aicIdx, FA_S2_END_INDEX, false));
         firstFdDataWorkspaceIdx =
@@ -780,9 +892,16 @@ __aicore__ inline void SparseFlashMlaVllmCsaKernel<CubeBlockType, VecBlockType>:
                         this->SetRunInfo(runInfo1, runParam, taskId, s2LoopCount, s2LoopLimit, multiCoreInnerIdx);
                     }
                     if ASCEND_IS_AIV {
-                        if (notLastThreeLoop) {
+                        if constexpr (IS_WIDE_G) {
+                            // Slot t % 2 can only be overwritten after the Cube
+                            // finished reading task t-2. Drain the last two credits.
+                            if (taskId > 1 && notLast) {
+                                CrossCoreWaitFlag<CROSS_CORE_SYNC_MODE, PIPE_MTE3>(CROSSCORE_V0RES(2));
+                            }
+                        }
+                        if (notLastThreeLoop && constInfo.decodeGather == nullptr) {
                             RunInfo &runInfo1 = runInfo[taskId % 4];
-                            this->vecBlock.ProcessVec0(this->v0ResGmBuffers.Get(runInfo1.taskIdMod3), runInfo1,
+                            this->vecBlock.ProcessVec0(GetGatherBuffer(runInfo1), runInfo1,
                                                        this->constInfo);
                         }
                         if (taskId > 1 && notLast) {
@@ -801,8 +920,12 @@ __aicore__ inline void SparseFlashMlaVllmCsaKernel<CubeBlockType, VecBlockType>:
                     } else {
                         if (taskId > 0 && notLastTwoLoop) {
                             RunInfo &runInfo1 = runInfo[(taskId + 3) % 4];
-                            this->cubeBlock.IterateLoadQK(this->v0ResGmBuffers.Get(runInfo1.taskIdMod3), runInfo1,
+                            this->cubeBlock.IterateLoadQK(GetGatherBuffer(runInfo1), runInfo1,
                                                           this->constInfo, isFirstLoop);
+                            if constexpr (IS_WIDE_G) {
+                                CrossCoreSetFlag<CROSS_CORE_SYNC_MODE, PIPE_MTE2>(CROSSCORE_V0RES(2));
+                                CrossCoreSetFlag<CROSS_CORE_SYNC_MODE, PIPE_MTE2>(CROSSCORE_V0RES(2) + AIV0_AIV1_OFFSET);
+                            }
                             isFirstLoop = false;
                         } else {
                             if constexpr (IS_SPLIT_G) {
@@ -852,13 +975,17 @@ __aicore__ inline void SparseFlashMlaVllmCsaKernel<CubeBlockType, VecBlockType>:
 {
     // GS1合轴, 不切G, 只切S1
     runParam.s1oIdx = gS1Index * runParam.qSNumInOneBlock;
-    if constexpr (IS_SPLIT_G) {
+    if (constInfo.decodeGather != nullptr) {
+        runParam.goIdx = aicIdx * decodeHeads;
+        runParam.gSplitSize = decodeHeads;
+    } else if constexpr (IS_SPLIT_G) {
         int64_t halfG = (constInfo.gSize + 1) / 2; // ceil(gSize/2), 第一个AIC多处理一行
         runParam.goIdx = (aicIdx % 2 == 0) ? 0 : halfG;
         runParam.gSplitSize = (aicIdx % 2 == 0) ? halfG : (constInfo.gSize - halfG);
     } else {
         runParam.goIdx = 0;
         runParam.gSplitSize = constInfo.gSize;
+
     }
 }
 

@@ -25,16 +25,16 @@ using AscendC::Reg::StoreDist;
 
 #include "common/flash_decode.h"
 
-#include <common/op_kernel/arch35/vf/vf_flash_decode_arch35.h>
+#include SMLA_A5_OP_HEADER(arch35/vf/vf_flash_decode_arch35.h)
 
-#include <common/op_kernel/arch35/vf/vf_mul_sel_softmaxflashv2_cast_nz_sfa.h>
+#include SMLA_A5_OP_HEADER(arch35/vf/vf_mul_sel_softmaxflashv2_cast_nz_sfa.h)
 
-#include <common/op_kernel/arch35/vf/vf_flashupdate_new.h>
+#include SMLA_A5_OP_HEADER(arch35/vf/vf_flashupdate_new.h)
 
-#include <common/op_kernel/buffers_policy.h>
-#include <common/op_kernel/attn_buffer_manager.h>
-#include <common/op_kernel/attn_buffer.h>
-#include <common/op_kernel/init_output.h>
+#include SMLA_A5_OP_HEADER(buffers_policy.h)
+#include SMLA_A5_OP_HEADER(attn_buffer_manager.h)
+#include SMLA_A5_OP_HEADER(attn_buffer.h)
+#include SMLA_A5_OP_HEADER(init_output.h)
 
 using namespace AscendC;
 using namespace FaVectorApi;
@@ -77,6 +77,30 @@ public:
 
     // ==================== Functions ======================
     __aicore__ inline CSABlockVec(){};
+    __aicore__ inline void StageDecode(ConstInfo &info)
+    {
+        if constexpr (canReuseKv) {
+            keyGm = cmpKVGm;
+            GlobalTensor<Q_T> staging;
+            staging.SetGlobalBuffer(reinterpret_cast<__gm__ Q_T *>(info.decodeGather));
+            const uint32_t n = Min(static_cast<uint32_t>(GetBlockNum() * 2U), 56U);
+            if (info.aivIdx >= n) {
+                return;
+            }
+            for (uint32_t row = info.aivIdx * KV_PROCESS_UNIT; row < info.cmpSparseBlockCount;
+                 row += n * KV_PROCESS_UNIT) {
+                LocalTensor<int64_t> tile(TPosition::VECIN, 224U * 1024 + (row & ~127U) * 8, 128);
+                auto buf = this->stage0OutBufs[pingPongV0].tensor;
+                WaitFlag<HardEvent::MTE3_MTE2>(INNERCORE_STAGE0OUT_MTE3_MTE2(pingPongV0));
+                CopyInPairs(buf, tile, row & 127U);
+                SetFlag<HardEvent::MTE2_MTE3>(INNERCORE_STAGE0OUT_MTE2_MTE3(pingPongV0));
+                WaitFlag<HardEvent::MTE2_MTE3>(INNERCORE_STAGE0OUT_MTE2_MTE3(pingPongV0));
+                DataCopy(staging[row * dVTemplateType], buf, static_cast<uint32_t>(KV_PROCESS_UNIT * dVTemplateType));
+                SetFlag<HardEvent::MTE3_MTE2>(INNERCORE_STAGE0OUT_MTE3_MTE2(pingPongV0));
+                pingPongV0 ^= 1;
+            }
+        }
+    }
     __aicore__ inline void InitVecBlock(__gm__ uint8_t *cuSeqlensQ, __gm__ uint8_t *cuSeqlensOriKv,
                                         __gm__ uint8_t *cuSeqlensCmpKv, __gm__ uint8_t *seqUsedOriKV,
                                         __gm__ uint8_t *seqUsedCmpKV, __gm__ uint8_t *cmpResidualKV)
@@ -252,7 +276,8 @@ private:
                TEMPLATE_MODE == SMLATemplateMode::CSA_TEMPLATE_MODE && dVTemplateType == 512 &&
                sizeof(KV_T) == 2 && s2BaseSize == 128 && info.cmpMaskMode != 0 && !info.hasCmpTopkLength;
     }
-    __aicore__ inline void CopyInPairs(LocalTensor<KV_T> dst, GlobalTensor<SparseIndex> &tile, int64_t s2);
+    template <typename IndexTensor>
+    __aicore__ inline void CopyInPairs(LocalTensor<KV_T> dst, IndexTensor &tile, int64_t s2);
     __aicore__ inline GlobalTensor<SparseIndex> GetSparseTile(const RunInfo &runInfo, const ConstInfo &constInfo);
     __aicore__ inline void CalSparseCalSize(const RunInfo &runInfo, ConstInfo &constInfo);
     __aicore__ inline int64_t GetkeyOffset(int64_t s2Idx, const RunInfo &runInfo, ConstInfo &constInfo);
@@ -346,7 +371,8 @@ private:
     // Each AIV owns a fixed slice of each full V0 GM tile. Remember the
     // immutable address row that supplied each of the three staging slots.
     uint64_t tileStart = 0;
-    uint64_t lastKvTileStart[3] = {UINT64_MAX, UINT64_MAX, UINT64_MAX};
+    uint64_t lastKvTileStart[3];
+    uint32_t validKvSlots = 0;
     uint32_t pingPongV0 = 0;
     __gm__ uint8_t *fdStagingBase = nullptr;
     GlobalTensor<float> stagingOutGm;
@@ -607,8 +633,9 @@ __aicore__ inline void CSABlockVec<TEMPLATE_ARGS>::CopyIn8Block(LocalTensor<KV_T
 }
 
 TEMPLATES_DEF_NO_DEFAULT
+template <typename IndexTensor>
 __aicore__ inline void CSABlockVec<TEMPLATE_ARGS>::CopyInPairs(LocalTensor<KV_T> dst,
-                                                               GlobalTensor<SparseIndex> &tile, int64_t s2)
+                                                               IndexTensor &tile, int64_t s2)
 {
     // For packed pairs the high word is the distance in rows. A gap of -rowBytes
     // broadcasts a duplicate KV row in the same two-block DMA.
@@ -654,10 +681,28 @@ __aicore__ inline void CSABlockVec<TEMPLATE_ARGS>::ProcessSparseKv(
                   TEMPLATE_MODE == SMLATemplateMode::ORI_SPARSE_TEMPLATE_MODE ||
                   TEMPLATE_MODE == SMLATemplateMode::ORI_CMP_SPARSE_TEMPLATE_MODE) {
         int64_t curSparseCalSize = this->sparseCalSize;
-        if (curSparseCalSize == 0) {
-            if constexpr (canReuseKv) {
-                lastKvTileStart[runInfo.taskIdMod3] = UINT64_MAX;
+        if constexpr (canReuseKv) {
+            // Partial tiles repartition lanes, including lanes with no rows.
+            // Invalidate the slot before any early return. Never read an
+            // uninitialized start offset on the first full tile.
+            if (runInfo.s2RealSize != s2BaseSize) {
+                validKvSlots &= ~(1U << (IS_WIDE_G ? runInfo.taskIdMod2 : runInfo.taskIdMod3));
+                if (curSparseCalSize > 0 && curSparseCalSize <= KV_COPYIN_UNIT) {
+                    auto tile = GetSparseTile(runInfo, constInfo);
+                    int64_t s2 = sparseS2Start;
+                    auto dst = this->stage0OutBufs[pingPongV0].tensor;
+                    WaitFlag<HardEvent::MTE3_MTE2>(INNERCORE_STAGE0OUT_MTE3_MTE2(pingPongV0));
+                    CopyIn8Block<false>(dst, 0, s2, tile, runInfo, constInfo);
+                    SetFlag<HardEvent::MTE2_MTE3>(INNERCORE_STAGE0OUT_MTE2_MTE3(pingPongV0));
+                    WaitFlag<HardEvent::MTE2_MTE3>(INNERCORE_STAGE0OUT_MTE2_MTE3(pingPongV0));
+                    CopyOutKvUb2Gm(v0ResGm, dst, curSparseCalSize, sparseS2Start, runInfo, constInfo);
+                    SetFlag<HardEvent::MTE3_MTE2>(INNERCORE_STAGE0OUT_MTE3_MTE2(pingPongV0));
+                    pingPongV0 ^= 1;
+                    return;
+                }
             }
+        }
+        if (curSparseCalSize == 0) {
             return;
         }
 
@@ -672,11 +717,11 @@ __aicore__ inline void CSABlockVec<TEMPLATE_ARGS>::ProcessSparseKv(
         const bool usePairs = UsePackedPairs(constInfo) && runInfo.s2RealSize == s2BaseSize;
 
         if constexpr (canReuseKv) {
-            auto &saved = lastKvTileStart[runInfo.taskIdMod3];
-            const uint64_t prior = saved;
-            // A partial tile can repartition the lanes. Never reuse it.
-            saved = UINT64_MAX;
             if (runInfo.s2RealSize == s2BaseSize) {
+                const uint32_t bit = 1U << (IS_WIDE_G ? runInfo.taskIdMod2 : runInfo.taskIdMod3);
+                auto &saved = lastKvTileStart[(IS_WIDE_G ? runInfo.taskIdMod2 : runInfo.taskIdMod3)];
+                const uint64_t prior = (validKvSlots & bit) ? saved : UINT64_MAX;
+                validKvSlots |= bit;
                 saved = tileStart;
                 if (prior != UINT64_MAX) {
                     auto prev = cmpKvPhyAddrGm.template ReinterpretCast<int64_t>()[prior];
@@ -786,7 +831,7 @@ __aicore__ inline void CSABlockVec<TEMPLATE_ARGS>::InitVec1SoftmaxFromSinks(Loca
     }
     int64_t sinksOffset = 0;
     if constexpr (!IS_SPLIT_G) {
-        sinksOffset = GetBlockIdx() % 2 == 0 ? 0 : runInfo.firstHalfMRealSize; // 2：判断块索引的奇偶性
+        sinksOffset = runInfo.goIdx + (GetBlockIdx() % 2 == 0 ? 0 : runInfo.firstHalfMRealSize); // 2：判断块索引的奇偶性
     } else {
         sinksOffset = runInfo.goIdx;
         if (constInfo.subBlockIdx == 1) {
@@ -2102,6 +2147,62 @@ __aicore__ inline void CSABlockVec<TEMPLATE_ARGS>::GetKVPhyAddrForKvType(
         blkTableUb = LocalTensor<int32_t>(TPosition::VECIN, phyAddrUb, maxBlockNumPerBatch);
         phyAddrUb = CeilAlign(phyAddrUb + maxBlockNumPerBatch * sizeof(int32_t), BUFFER_SIZE_BYTE_32B);
     }
+    if constexpr (canReuseKv) {
+        if (constInfo.decodeGather != nullptr) {
+            LocalTensor<int32_t> indices(TPosition::VECIN, phyAddrUb, sparseBlockCount);
+            LocalTensor<uint32_t> offsets(TPosition::VECIN, 224U * 1024, sparseBlockCount * 2);
+            CopyPaTableToUb(blkTableUb, 0, blockTableGm, maxBlockNumPerBatch);
+            DataCopy(indices, sparseIndicesGm, sparseBlockCount);
+            SetFlag<HardEvent::MTE2_V>(INNERCORE_PHYADDR_SPARSEIDX_READY);
+            WaitFlag<HardEvent::MTE2_V>(INNERCORE_PHYADDR_SPARSEIDX_READY);
+            GetKVPhyAddrVFPa<true>(offsets, indices, blkTableUb, sparseBlockCount / 128, 128,
+                                   blockSize, shiftRightNum, constInfo.sparseBlockSize,
+                                   static_cast<uint32_t>(constInfo.dSize), kvStride);
+            SetFlag<HardEvent::V_S>(0);
+            WaitFlag<HardEvent::V_S>(0);
+            SetFlag<HardEvent::V_MTE2>(0);
+            WaitFlag<HardEvent::V_MTE2>(0);
+            return;
+        }
+    }
+    if constexpr ((IS_SPLIT_G || IS_WIDE_G) && LAYOUT_T == SMLA_LAYOUT::TND && canReuseKv) {
+        // One query gives the first AIV the entire address row. Queue both
+        // independent GM reads before waiting, without setting up a slot ring.
+        const bool singleRow = IS_WIDE_G ? (constInfo.bSize == 1 && nextGs1Idx == gS1StartIdx + 1) :
+            (constInfo.s1Size == 1 && constInfo.bSize == 1 && !hasActualSeqQlen && hasActualSeqKvlen &&
+             bN2StartIdx == 0 && bN2EndIdx == 1 && gS1StartIdx == 0);
+        if (singleRow && UsePackedPairs(constInfo)) {
+            if (vecCoreIdx != 0) {
+                return;
+            }
+            // For the only causal query the residual is smaller than cmpRatio,
+            // so floor((used * cmpRatio + residual) / cmpRatio) equals used.
+            // CanUseWideG already verified full Top-K for the shortest row.
+            const int32_t valid = IS_WIDE_G ? static_cast<int32_t>(sparseBlockCount) :
+                Min(actualSeqKvlenGm.GetValue(0), static_cast<int32_t>(sparseBlockCount));
+            const uint32_t row = IS_WIDE_G ? gS1StartIdx : 0;
+            if (valid <= 0) {
+                return;
+            }
+            const uint32_t addr = phyAddrUb + alignedSparseBlockCount * sizeof(int32_t);
+            LocalTensor<int32_t> indices(TPosition::VECIN, phyAddrUb, alignedSparseBlockCount);
+            LocalTensor<uint32_t> offsets(TPosition::VECIN, addr, alignedSparseBlockCount * 2);
+            CopyPaTableToUb(blkTableUb, 0, blockTableGm, maxBlockNumPerBatch);
+            CopySparseIdxToUb(indices, 0, row, valid, sparseIndicesGm, sparseBlockCount);
+            SetFlag<HardEvent::MTE2_V>(INNERCORE_PHYADDR_SPARSEIDX_READY);
+            WaitFlag<HardEvent::MTE2_V>(INNERCORE_PHYADDR_SPARSEIDX_READY);
+            const uint16_t loops = (valid + s2NumPerLoop - 1) / s2NumPerLoop;
+            GetKVPhyAddrVFPa<true>(offsets, indices, blkTableUb, loops, valid - (loops - 1) * s2NumPerLoop,
+                                   blockSize, shiftRightNum, constInfo.sparseBlockSize,
+                                   static_cast<uint32_t>(constInfo.dSize), kvStride);
+            SetFlag<HardEvent::V_MTE3>(INNERCORE_PHYADDR_KVADDR_READY);
+            WaitFlag<HardEvent::V_MTE3>(INNERCORE_PHYADDR_KVADDR_READY);
+            CopyPhyAddrToGm(offsets, 0, row, valid, s2NumPerLoop, phyAddrGm, alignedSparseBlockCount);
+            SetFlag<HardEvent::MTE3_V>(INNERCORE_PHYADDR_KVADDR_FREE);
+            WaitFlag<HardEvent::MTE3_V>(INNERCORE_PHYADDR_KVADDR_FREE);
+            return;
+        }
+    }
     // 第一遍: 统计totalValidS1
     int64_t totalValidS1 = 0;
     uint32_t tmpGS1Start = gS1StartIdx;
@@ -2325,17 +2426,13 @@ __aicore__ inline void CSABlockVec<TEMPLATE_ARGS>::GetKVPhyAddr(
     GlobalTensor<int32_t> cmpTopkLengthGm, GlobalTensor<int32_t> cmpResidualKvGm, GlobalTensor<int32_t> actualSeqQlenGm,
     GlobalTensor<int32_t> cuSeqlensQGm, __gm__ uint8_t *workspace, ConstInfo &constInfo)
 {
-    if (hasLoad == 0) {
-        return;
-    }
-
     // GM分配: ori在前, cmp在后
     int64_t v0TotalOffset = 0;
     uint32_t v0ResSize = constInfo.s2BaseSize * constInfo.dSize * sizeof(Q_T);
     if constexpr (IS_SPLIT_G) {
         v0TotalOffset = v0ResSize * 3 * (GetBlockNum() >> 1U);
     } else {
-        v0TotalOffset = v0ResSize * 3 * GetBlockNum();
+        v0TotalOffset = v0ResSize * (IS_WIDE_G ? 2U : 3U) * GetBlockNum();
     }
 
     // SMLA特有: 加上s2RealBuf大小
@@ -2359,6 +2456,9 @@ __aicore__ inline void CSABlockVec<TEMPLATE_ARGS>::GetKVPhyAddr(
         this->cmpKvPhyAddrGm.SetGlobalBuffer((__gm__ uint32_t *)(workspace + v0TotalOffset + oriPhyAddrSize));
     }
 
+    if (hasLoad == 0 && constInfo.decodeGather == nullptr) {
+        return;
+    }
     // ori部分 (先计算)
     if constexpr (TEMPLATE_MODE == SMLATemplateMode::ORI_SPARSE_TEMPLATE_MODE ||
                   TEMPLATE_MODE == SMLATemplateMode::ORI_CMP_SPARSE_TEMPLATE_MODE) {
