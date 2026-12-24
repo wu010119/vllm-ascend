@@ -83,12 +83,13 @@ public:
             keyGm = cmpKVGm;
             GlobalTensor<Q_T> staging;
             staging.SetGlobalBuffer(reinterpret_cast<__gm__ Q_T *>(info.decodeGather));
-            const uint32_t n = Min(static_cast<uint32_t>(GetBlockNum() * 2U), 56U);
-            if (info.aivIdx >= n) {
+            // Use the same AIV count for lane selection and the stride between 16-row groups.
+            const uint32_t aivCount = static_cast<uint32_t>(GetBlockNum() * GetTaskRatio());
+            if (info.aivIdx >= aivCount) {
                 return;
             }
             for (uint32_t row = info.aivIdx * KV_PROCESS_UNIT; row < info.cmpSparseBlockCount;
-                 row += n * KV_PROCESS_UNIT) {
+                 row += aivCount * KV_PROCESS_UNIT) {
                 LocalTensor<int64_t> tile(TPosition::VECIN, 224U * 1024 + (row & ~127U) * 8, 128);
                 auto buf = this->stage0OutBufs[pingPongV0].tensor;
                 WaitFlag<HardEvent::MTE3_MTE2>(INNERCORE_STAGE0OUT_MTE3_MTE2(pingPongV0));
